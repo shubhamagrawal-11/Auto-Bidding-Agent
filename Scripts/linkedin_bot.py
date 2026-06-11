@@ -9,10 +9,13 @@ from config import (
 )
 from dedup import is_duplicate, mark_done, count_today, author_commented_today
 from comment_generator import generate_comment
+from logger import get_logger
+
+log = get_logger("LinkedIn")
 
 def in_business_hours():
     h = datetime.now().hour
-    return BUSINESS_HOURS_START <= h <= BUSINESS_HOURS_END
+    return BUSINESS_HOURS_START <= h < BUSINESS_HOURS_END
 
 def human_delay(a=2.5, b=6.0):
     time.sleep(random.uniform(a, b))
@@ -21,7 +24,7 @@ def safe_goto(page, url):
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=20000)
     except Exception as e:
-        print(f"[LinkedIn] Navigation interrupted ({e.__class__.__name__}), settling...")
+        log.warning(f"Navigation interrupted ({e.__class__.__name__}), settling...")
         time.sleep(3)
 
 def login(page):
@@ -35,21 +38,20 @@ def login(page):
         page.click("button[type='submit']")
     except Exception:
         pass
-    print("[LinkedIn] >>> If verification appears, complete it in the browser, then press ENTER <<<")
+    log.info(">>> If verification appears, complete it in the browser, then press ENTER <<<")
 
-def search_and_comment(page, keyword: str, daily_count: list):
+def search_and_comment(page, keyword: str, daily_count: list, dry_run: bool = False):
     safe_goto(page, f"https://www.linkedin.com/search/results/content/?keywords={keyword.replace(' ', '%20')}&sortBy=date_posted")
     human_delay(3, 6)
 
     posts = page.query_selector_all("div[data-urn], div.feed-shared-update-v2")
-    print(f"[LinkedIn] '{keyword}' → {len(posts)} posts found.")
+    log.info(f"'{keyword}' -> {len(posts)} posts found.")
 
     for post in posts:
         if daily_count[0] >= LINKEDIN_DAILY_LIMIT:
-            print("[LinkedIn] Daily limit reached.")
+            log.info("Daily limit reached.")
             return
 
-        # Extract stable post ID
         try:
             urn = post.get_attribute("data-urn") or post.get_attribute("data-id")
             if not urn:
@@ -65,10 +67,9 @@ def search_and_comment(page, keyword: str, daily_count: list):
         if not pid:
             continue
         if is_duplicate(pid, "linkedin"):
-            print("[LinkedIn] Skipping — already commented")
+            log.info("Skipping — already commented")
             continue
 
-        # Extract author
         author = ""
         try:
             el = post.query_selector("span.update-components-actor__name, span[aria-hidden='true'].hoverable-link-text")
@@ -78,10 +79,9 @@ def search_and_comment(page, keyword: str, daily_count: list):
             pass
 
         if author_commented_today(author, "linkedin"):
-            print(f"[LinkedIn] Skipping — already commented on {author}'s post today")
+            log.info(f"Skipping — already commented on {author}'s post today")
             continue
 
-        # Extract post text
         post_text = ""
         for sel in ["span.break-words", "div.update-components-text", "div[class*='commentary']"]:
             try:
@@ -95,8 +95,14 @@ def search_and_comment(page, keyword: str, daily_count: list):
         if len(post_text) < 30:
             continue
 
-        print(f"[LinkedIn] Generating comment for: {post_text[:80]}...")
+        log.info(f"Generating comment for: {post_text[:80]}...")
         comment = generate_comment(post_text)
+
+        if dry_run:
+            log.info(f"[DRY-RUN] Would post: {comment[:100]}...")
+            mark_done(pid, "linkedin", author)
+            daily_count[0] += 1
+            continue
 
         try:
             page.keyboard.press("Escape")
@@ -109,13 +115,13 @@ def search_and_comment(page, keyword: str, daily_count: list):
                 "button.comment-button, button[data-control-name='comment']"
             )
             if not comment_btn:
-                print("[LinkedIn] Comment button not found, skipping.")
+                log.warning("Comment button not found, skipping.")
                 continue
 
             try:
                 comment_btn.wait_for_element_state("enabled", timeout=5000)
             except Exception:
-                print("[LinkedIn] Comment button not enabled, skipping.")
+                log.warning("Comment button not enabled, skipping.")
                 continue
 
             comment_btn.click()
@@ -145,21 +151,24 @@ def search_and_comment(page, keyword: str, daily_count: list):
                 submit.click()
                 mark_done(pid, "linkedin", author)
                 daily_count[0] += 1
-                print(f"[LinkedIn] ✓ Comment posted ({daily_count[0]}/{LINKEDIN_DAILY_LIMIT})")
+                log.info(f"Comment posted ({daily_count[0]}/{LINKEDIN_DAILY_LIMIT})")
                 human_delay(30, 90)
         except Exception as e:
-            print(f"[LinkedIn] Error posting comment: {e}")
+            log.error(f"Error posting comment: {e}")
             continue
 
-def run():
+def run(dry_run: bool = False):
     if not in_business_hours():
-        print("[LinkedIn] Outside business hours. Exiting.")
+        log.info("Outside business hours. Exiting.")
         return
 
     today_count = [count_today("linkedin")]
     if today_count[0] >= LINKEDIN_DAILY_LIMIT:
-        print("[LinkedIn] Daily limit already reached.")
+        log.info("Daily limit already reached.")
         return
+
+    mode = "DRY-RUN" if dry_run else "LIVE"
+    log.info(f"Starting LinkedIn bot [{mode}]")
 
     with sync_playwright() as p:
         browser = p.chromium.launch_persistent_context(
@@ -179,23 +188,27 @@ def run():
         human_delay(4, 7)
 
         if not any(x in page.url for x in ["/feed", "/mynetwork", "/jobs", "/onboarding"]):
-            print("[LinkedIn] Not logged in — opening login page...")
+            log.info("Not logged in — opening login page...")
             login(page)
             input("[LinkedIn] >>> Press ENTER after you are logged in <<<")
             safe_goto(page, "https://www.linkedin.com/feed/")
             human_delay(3, 5)
         else:
-            print("[LinkedIn] Session restored — already logged in.")
+            log.info("Session restored — already logged in.")
 
         random.shuffle(KEYWORDS)
         for kw in KEYWORDS:
             if today_count[0] >= LINKEDIN_DAILY_LIMIT:
                 break
-            search_and_comment(page, kw, today_count)
+            search_and_comment(page, kw, today_count, dry_run=dry_run)
             human_delay(10, 25)
 
         browser.close()
-    print(f"[LinkedIn] Done. Total comments today: {today_count[0]}")
+    log.info(f"Done. Total comments today: {today_count[0]}")
 
 if __name__ == "__main__":
-    run()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true", help="Find posts and generate comments but do not post")
+    args = parser.parse_args()
+    run(dry_run=args.dry_run)

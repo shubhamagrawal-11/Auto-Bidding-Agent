@@ -9,16 +9,18 @@ from config import (
 )
 from dedup import is_duplicate, mark_done, count_today, author_commented_today
 from comment_generator import generate_comment
+from logger import get_logger
+
+log = get_logger("Twitter")
 
 def in_business_hours():
     h = datetime.now().hour
-    return BUSINESS_HOURS_START <= h <= BUSINESS_HOURS_END
+    return BUSINESS_HOURS_START <= h < BUSINESS_HOURS_END
 
 def human_delay(a=2.5, b=6.0):
     time.sleep(random.uniform(a, b))
 
 def extract_tweet_id(tweet) -> str:
-    """Extract stable numeric tweet ID from status URL."""
     try:
         link_el = tweet.query_selector("a[href*='/status/']")
         if link_el:
@@ -34,7 +36,7 @@ def safe_goto(page, url):
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=20000)
     except Exception as e:
-        print(f"[Twitter] Navigation interrupted ({e.__class__.__name__}), settling...")
+        log.warning(f"Navigation interrupted ({e.__class__.__name__}), settling...")
         time.sleep(3)
 
 def login(page):
@@ -45,7 +47,6 @@ def login(page):
         human_delay(0.5, 1.5)
         page.keyboard.press("Enter")
         human_delay(2, 3)
-        # Handle username confirmation if prompted
         try:
             user_input = page.wait_for_selector("input[data-testid='ocfEnterTextTextInput']", timeout=4000)
             user_input.fill(TWITTER_USERNAME)
@@ -58,51 +59,43 @@ def login(page):
         page.keyboard.press("Enter")
     except Exception:
         pass
-    print("[Twitter] >>> If verification appears, complete it in the browser, then press ENTER <<<")
+    log.info(">>> If verification appears, complete it in the browser, then press ENTER <<<")
 
-def search_and_reply(page, keyword: str, daily_count: list):
-    search_url = f"https://x.com/search?q={keyword.replace(' ', '%20')}&f=live"
-    safe_goto(page, search_url)
+def search_and_reply(page, keyword: str, daily_count: list, dry_run: bool = False):
+    safe_goto(page, f"https://x.com/search?q={keyword.replace(' ', '%20')}&f=live")
     human_delay(3, 6)
 
-    replied_this_keyword = 0
-
-    for attempt in range(10):  # max 10 tweets per keyword
+    for attempt in range(10):
         if daily_count[0] >= TWITTER_DAILY_LIMIT:
-            print("[Twitter] Daily limit reached.")
+            log.info("Daily limit reached.")
             return
 
-        # Re-query tweets fresh each iteration to avoid stale DOM
         tweets = page.query_selector_all("article[data-testid='tweet']")
         if attempt == 0:
-            print(f"[Twitter] '{keyword}' → {len(tweets)} tweets found.")
+            log.info(f"'{keyword}' -> {len(tweets)} tweets found.")
         if attempt >= len(tweets):
             break
 
         tweet = tweets[attempt]
-
-        # Stable tweet ID from status URL
         pid = extract_tweet_id(tweet)
         if not pid:
             continue
         if is_duplicate(pid, "twitter"):
-            print("[Twitter] Skipping — already replied")
+            log.info("Skipping — already replied")
             continue
 
-        # Extract author
         author = ""
         try:
-            author_el = tweet.query_selector("div[data-testid='User-Name'] span")
-            if author_el:
-                author = author_el.inner_text().strip()
+            el = tweet.query_selector("div[data-testid='User-Name'] span")
+            if el:
+                author = el.inner_text().strip()
         except Exception:
             pass
 
         if author_commented_today(author, "twitter"):
-            print(f"[Twitter] Skipping — already replied to {author} today")
+            log.info(f"Skipping — already replied to {author} today")
             continue
 
-        # Extract tweet text
         try:
             text_el = tweet.query_selector("div[data-testid='tweetText']")
             tweet_text = text_el.inner_text().strip() if text_el else ""
@@ -112,16 +105,21 @@ def search_and_reply(page, keyword: str, daily_count: list):
         if len(tweet_text) < 30:
             continue
 
-        print(f"[Twitter] Generating reply for: {tweet_text[:80]}...")
+        log.info(f"Generating reply for: {tweet_text[:80]}...")
         comment = generate_comment(tweet_text)
         if len(comment) > 270:
             comment = comment[:270].rsplit(' ', 1)[0] + "..."
+
+        if dry_run:
+            log.info(f"[DRY-RUN] Would reply: {comment[:100]}...")
+            mark_done(pid, "twitter", author)
+            daily_count[0] += 1
+            continue
 
         try:
             page.keyboard.press("Escape")
             human_delay(0.5, 1)
 
-            # Re-query the tweet fresh before clicking
             tweets_fresh = page.query_selector_all("article[data-testid='tweet']")
             if attempt >= len(tweets_fresh):
                 continue
@@ -140,32 +138,33 @@ def search_and_reply(page, keyword: str, daily_count: list):
                 continue
             box.click()
             human_delay(0.5, 1)
-
             for char in comment:
                 box.type(char, delay=random.randint(30, 90))
-
             human_delay(1, 2)
+
             submit = page.query_selector("button[data-testid='tweetButton']")
             if submit:
                 submit.click()
                 mark_done(pid, "twitter", author)
                 daily_count[0] += 1
-                replied_this_keyword += 1
-                print(f"[Twitter] ✓ Reply posted ({daily_count[0]}/{TWITTER_DAILY_LIMIT})")
+                log.info(f"Reply posted ({daily_count[0]}/{TWITTER_DAILY_LIMIT})")
                 human_delay(40, 100)
         except Exception as e:
-            print(f"[Twitter] Error posting reply: {e}")
+            log.error(f"Error posting reply: {e}")
             continue
 
-def run():
+def run(dry_run: bool = False):
     if not in_business_hours():
-        print("[Twitter] Outside business hours. Exiting.")
+        log.info("Outside business hours. Exiting.")
         return
 
     today_count = [count_today("twitter")]
     if today_count[0] >= TWITTER_DAILY_LIMIT:
-        print("[Twitter] Daily limit already reached.")
+        log.info("Daily limit already reached.")
         return
+
+    mode = "DRY-RUN" if dry_run else "LIVE"
+    log.info(f"Starting Twitter bot [{mode}]")
 
     with sync_playwright() as p:
         browser = p.chromium.launch_persistent_context(
@@ -185,23 +184,27 @@ def run():
         human_delay(4, 7)
 
         if not any(x in page.url for x in ["/home", "/feed"]):
-            print("[Twitter] Not logged in. Opening login page...")
+            log.info("Not logged in — opening login page...")
             login(page)
             input("[Twitter] >>> Press ENTER after you are logged in <<<")
             safe_goto(page, "https://x.com/home")
             human_delay(3, 5)
         else:
-            print("[Twitter] Session restored — already logged in.")
+            log.info("Session restored — already logged in.")
 
         random.shuffle(KEYWORDS)
         for kw in KEYWORDS:
             if today_count[0] >= TWITTER_DAILY_LIMIT:
                 break
-            search_and_reply(page, kw, today_count)
+            search_and_reply(page, kw, today_count, dry_run=dry_run)
             human_delay(15, 30)
 
         browser.close()
-    print(f"[Twitter] Done. Total replies today: {today_count[0]}")
+    log.info(f"Done. Total replies today: {today_count[0]}")
 
 if __name__ == "__main__":
-    run()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true", help="Find posts and generate comments but do not post")
+    args = parser.parse_args()
+    run(dry_run=args.dry_run)

@@ -1,5 +1,6 @@
 # Credentials & API keys
 browser_session/config.py
+.env
 
 # Browser sessions (contains login cookies)
 browser_session/linkedin/
